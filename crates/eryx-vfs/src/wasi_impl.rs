@@ -277,12 +277,8 @@ impl VfsReaddirIterator {
         let converted: Vec<types::DirectoryEntry> = entries
             .into_iter()
             .map(|e| types::DirectoryEntry {
+                type_: descriptor_type(&e.metadata),
                 name: e.name,
-                type_: if e.metadata.is_dir {
-                    types::DescriptorType::Directory
-                } else {
-                    types::DescriptorType::RegularFile
-                },
             })
             .collect();
         Self {
@@ -318,6 +314,7 @@ pub fn vfs_error_to_error_code(err: &crate::VfsError) -> types::ErrorCode {
         VfsError::NotFile(_) => types::ErrorCode::IsDirectory,
         VfsError::DirectoryNotEmpty(_) => types::ErrorCode::NotEmpty,
         VfsError::InvalidPath(_) => types::ErrorCode::Invalid,
+        VfsError::Loop(_) => types::ErrorCode::Loop,
         VfsError::Io(_) => types::ErrorCode::Io,
         // Only real-directory mounts produce host errors; pure VFS never does.
         VfsError::HostIo(_) => types::ErrorCode::Io,
@@ -363,13 +360,24 @@ pub(crate) fn vfs_identity(path: &str) -> String {
 }
 
 /// Metadata hash for a VFS object, which wasi-libc reports as its inode
-/// number: stable while the object exists at `path`, so writing a file
-/// leaves it unchanged (#974). A file's creation time is mixed in, so a new
-/// file in a deleted one's place gets a new identity. A directory hashes its
-/// path alone, as it always has.
-pub(crate) fn vfs_metadata_hash(path: &str, meta: &Metadata) -> u64 {
+/// number.
+///
+/// In a storage that numbers its files ([`Metadata::inode`]) it is the
+/// file's number, so every name of a file has the same one, mixed with
+/// `storage` (which of the context's storages it is in) so that two
+/// storages' numbers don't meet.
+///
+/// Otherwise it is stable while the object exists at `path`, so writing a
+/// file leaves it unchanged (#974). A file's creation time is mixed in, so a
+/// new file in a deleted one's place gets a new identity. A directory hashes
+/// its path alone, as it always has.
+pub(crate) fn vfs_metadata_hash(storage: usize, path: &str, meta: &Metadata) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(inode) = meta.inode {
+        ("eryx-inode", storage, inode).hash(&mut hasher);
+        return hasher.finish();
+    }
     vfs_identity(path).hash(&mut hasher);
     meta.is_dir.hash(&mut hasher);
     if !meta.is_dir {
@@ -378,15 +386,22 @@ pub(crate) fn vfs_metadata_hash(path: &str, meta: &Metadata) -> u64 {
     hasher.finish()
 }
 
+/// What kind of object `meta` describes.
+fn descriptor_type(meta: &Metadata) -> types::DescriptorType {
+    if meta.is_dir {
+        types::DescriptorType::Directory
+    } else if meta.is_symlink {
+        types::DescriptorType::SymbolicLink
+    } else {
+        types::DescriptorType::RegularFile
+    }
+}
+
 /// Convert Metadata to DescriptorStat.
 pub fn metadata_to_stat(meta: &Metadata) -> types::DescriptorStat {
     types::DescriptorStat {
-        type_: if meta.is_dir {
-            types::DescriptorType::Directory
-        } else {
-            types::DescriptorType::RegularFile
-        },
-        link_count: 1,
+        type_: descriptor_type(meta),
+        link_count: meta.links,
         size: meta.size,
         data_access_timestamp: Some(systemtime_to_datetime(meta.accessed)),
         data_modification_timestamp: Some(systemtime_to_datetime(meta.modified)),
@@ -435,11 +450,9 @@ mod tests {
             size: 3,
             ..Metadata::default()
         };
+        let hash = |path: &str, meta: &Metadata| vfs_metadata_hash(0, path, meta);
         assert_eq!(vfs_identity("/a/./b/"), vfs_identity("/a/b"));
-        assert_eq!(
-            vfs_metadata_hash("/a/./b", &meta),
-            vfs_metadata_hash("/a/b", &meta)
-        );
+        assert_eq!(hash("/a/./b", &meta), hash("/a/b", &meta));
 
         // Writing the file changes its size and mtime, not its identity:
         // wasi-libc uses the hash as the inode number (#974).
@@ -448,24 +461,39 @@ mod tests {
             modified: meta.modified + std::time::Duration::from_secs(1),
             ..meta.clone()
         };
-        assert_eq!(
-            vfs_metadata_hash("/a/b", &meta),
-            vfs_metadata_hash("/a/b", &written)
-        );
+        assert_eq!(hash("/a/b", &meta), hash("/a/b", &written));
 
         // A different path, or a new file at the same path, is a different
         // object.
-        assert_ne!(
-            vfs_metadata_hash("/a/b", &meta),
-            vfs_metadata_hash("/a/c", &meta)
-        );
+        assert_ne!(hash("/a/b", &meta), hash("/a/c", &meta));
         let replaced = Metadata {
             created: meta.created + std::time::Duration::from_secs(1),
             ..meta.clone()
         };
+        assert_ne!(hash("/a/b", &meta), hash("/a/b", &replaced));
+    }
+
+    #[test]
+    fn a_numbered_file_has_its_number_under_every_name() {
+        let numbered = |inode| Metadata {
+            inode: Some(inode),
+            links: 2,
+            ..Metadata::default()
+        };
+        // Two names of one file: one number, whatever the paths.
+        assert_eq!(
+            vfs_metadata_hash(3, "/data/a", &numbered(7)),
+            vfs_metadata_hash(3, "/data/sub/b", &numbered(7))
+        );
+        // Another file, or the same number in another storage, is another
+        // object.
         assert_ne!(
-            vfs_metadata_hash("/a/b", &meta),
-            vfs_metadata_hash("/a/b", &replaced)
+            vfs_metadata_hash(3, "/data/a", &numbered(7)),
+            vfs_metadata_hash(3, "/data/a", &numbered(8))
+        );
+        assert_ne!(
+            vfs_metadata_hash(3, "/data/a", &numbered(7)),
+            vfs_metadata_hash(4, "/data/a", &numbered(7))
         );
     }
 }

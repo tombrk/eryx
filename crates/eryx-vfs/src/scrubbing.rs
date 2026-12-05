@@ -212,8 +212,26 @@ impl<S: VfsStorage> VfsStorage for ScrubbingStorage<S> {
         self.inner.stat(path).await
     }
 
+    async fn lstat(&self, path: &str) -> VfsResult<Metadata> {
+        self.inner.lstat(path).await
+    }
+
     async fn identity(&self, path: &str) -> VfsResult<Metadata> {
         self.inner.identity(path).await
+    }
+
+    async fn read_link(&self, path: &str) -> VfsResult<String> {
+        self.inner.read_link(path).await
+    }
+
+    async fn symlink(&self, target: &str, path: &str) -> VfsResult<()> {
+        self.refuse_links(path)?;
+        self.inner.symlink(target, path).await
+    }
+
+    async fn hard_link(&self, from: &str, to: &str, follow: bool) -> VfsResult<()> {
+        self.refuse_links(to)?;
+        self.inner.hard_link(from, to, follow).await
     }
 
     async fn mkdir(&self, path: &str) -> VfsResult<()> {
@@ -253,6 +271,20 @@ impl<S: VfsStorage> VfsStorage for ScrubbingStorage<S> {
 
     fn mkdir_sync(&self, path: &str) -> VfsResult<()> {
         self.inner.mkdir_sync(path)
+    }
+}
+
+impl<S> ScrubbingStorage<S> {
+    /// Refuse a link at `path` where scrubbing depends on paths: what is
+    /// written under one path would land under another, as with a rename,
+    /// and skip or take the other's scrubbing.
+    fn refuse_links(&self, path: &str) -> VfsResult<()> {
+        if self.policy.is_path_based() && !self.secrets.is_empty() {
+            return Err(VfsError::PermissionDenied(format!(
+                "links are not supported with path-based file scrubbing: {path}"
+            )));
+        }
+        Ok(())
     }
 }
 

@@ -317,17 +317,32 @@ and knows nothing of chunks or disks.
   behind when dropped; `VfsStorage::runs_to_completion` tells them to keep
   the operation and poll it instead.
 - Errors name the kind of failure and never the path.
+- Links are the filesystem's (`VfsStorage::symlink`, `hard_link`,
+  `read_link`, `lstat`), and lead nowhere outside it: the guest follows a
+  link from its directory, and an absolute one from the filesystem's root.
+  So an absolute target is kept without the mount point and read back with
+  it, one outside the mount can't be made (`EPERM`), and `..` stops at the
+  root. A hard link between a guest filesystem and anything else is between
+  two filesystems (`EXDEV`), as a rename is. A file's link count and inode
+  number are the guest's, so its names share one number.
 
 ### What the host still does with a path
 
 `GuestFsStorage` sits under the hybrid VFS, which still handles the sandbox's
 paths for it as for every storage: it normalizes them (`.` and `..`, by
-text), keeps a descriptor's path, tracks files unlinked while open by path,
-and hashes a path into the inode number the guest sees. None of that names
-anything on the host, and a mistake in it can reach only the same disk. It
-is path code outside the sandbox all the same, and it is why symbolic and
-hard links, which the filesystem has, are not reachable from a program yet:
-the storage interface has no operation for them.
+text), keeps a descriptor's path, and tracks files unlinked while open by
+path. None of that names anything on the host, and a mistake in it can
+reach only the same disk. It is path code outside the sandbox all the same,
+and with links it is not quite POSIX: `..` after a link goes back by text
+rather than from where the link led, a descriptor finds its file by path
+again at each call (through whatever link is there then), and a file
+unlinked while open is kept under its name.
+
+(wasi-libc before
+[WebAssembly/wasi-libc#914](https://github.com/WebAssembly/wasi-libc/pull/914),
+wasi-sdk 34's included, asks for a `stat`'s inode number without following
+the link, so `stat` through a link reports the link's number. The host
+answers what it is asked.)
 
 The way to remove it is a descriptor of the guest's: the hybrid VFS holds an
 inode number the guest handed out and forwards each call's path to it
@@ -379,8 +394,6 @@ twice is fetched twice.
 
 ## What is not built
 
-- **Links from a program.** See above: the filesystem has them, the storage
-  interface doesn't.
 - **Giving back the space of overwritten file data.** A pack is freed when
   nothing refers to any of it. One that is partly dead keeps its dead bytes;
   nothing rewrites it yet. `GuestFsStorage::usage` reports them.
@@ -415,11 +428,13 @@ twice is fetched twice.
 - `eryx-diskfs`: each operation, and the filesystem against a model of one
   under random operations, with syncs, remounts and runs cut off at their
   last flush in between (`tests/model.rs`).
-- `eryx-vfs` (`tests/disk.rs`): the storage through the guest; a WASI 0.3
-  program on a disk; programs appending to one file at once; a disk
-  whose storage fails, hangs, or was tampered with.
+- `eryx-vfs` (`tests/disk.rs`): the storage through the guest, links
+  included; a WASI 0.3 program on a disk, making and following links
+  through wasi-libc as pnpm does; programs appending to one file at once; a
+  disk whose storage fails, hangs, or was tampered with.
 - `eryx` (`tests/disk_storage.rs`): Python and the shell with its commands
-  on a disk, across two runs; git cloning into one (ignored by default).
+  on a disk, across two runs, links included; git cloning into one, and
+  pnpm installing into one with its defaults (both ignored by default).
 - `eryx-server` (`tests/disks.rs`): over gRPC, with the test as the client
   and as an object store that takes only requests signed for it. Each of
   the three stores, across runs; a client that won't sign, or signs

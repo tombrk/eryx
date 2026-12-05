@@ -29,7 +29,7 @@ use crate::hybrid::{HybridDescriptor, HybridVfsState};
 use crate::hybrid_bindings::{
     self as p2, HybridFilesystem, HybridFsError, HybridFsResult, types as p2t,
 };
-use crate::hybrid_host::{DirectoryListing, link_at_now, stream_error_code};
+use crate::hybrid_host::{DirectoryListing, stream_error_code};
 use crate::storage::VfsStorage;
 use crate::streams::MAX_READ_CHUNK;
 
@@ -348,14 +348,18 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
     }
 
     async fn link_at(
-        _store: &Accessor<U, Self>,
-        _fd: Resource<HybridDescriptor>,
-        _old_flags: types::PathFlags,
-        _old_path: String,
-        _new_fd: Resource<HybridDescriptor>,
-        _new_path: String,
+        store: &Accessor<U, Self>,
+        fd: Resource<HybridDescriptor>,
+        old_flags: types::PathFlags,
+        old_path: String,
+        new_fd: Resource<HybridDescriptor>,
+        new_path: String,
     ) -> HybridFsResult<()> {
-        link_at_now()
+        let op = store.with(|mut s| {
+            s.get()
+                .link_at_op(&fd, path_flags(old_flags), old_path, &new_fd, new_path)
+        })?;
+        op.await
     }
 
     async fn open_at(
@@ -413,10 +417,11 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
     async fn symlink_at(
         store: &Accessor<U, Self>,
         fd: Resource<HybridDescriptor>,
-        _old_path: String,
-        _new_path: String,
+        old_path: String,
+        new_path: String,
     ) -> HybridFsResult<()> {
-        store.with(|mut s| s.get().symlink_at_now(&fd))
+        let op = store.with(|mut s| s.get().symlink_at_op(&fd, old_path, new_path))?;
+        op.await
     }
 
     async fn unlink_file_at(

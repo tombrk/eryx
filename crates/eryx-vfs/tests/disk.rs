@@ -414,6 +414,170 @@ async fn a_disk_serves_files_as_any_storage_does() {
     assert_eq!(usage.total_bytes, 4096 * 64 * 1024);
 }
 
+/// The filesystem's symbolic and hard links, served as a storage's: one
+/// file under two names with one number, links followed by everything but
+/// what acts on the link itself, and absolute targets the sandbox's paths.
+#[tokio::test]
+async fn a_disk_keeps_symbolic_and_hard_links() {
+    let objects = Arc::new(MemoryObjects::new());
+    let storage = new_disk(&objects).await;
+    storage.mkdir("/data/pkg").await.unwrap();
+    storage.write("/data/pkg/index.js", b"one").await.unwrap();
+
+    // A hard link: one file under two names, and one number for both.
+    storage
+        .hard_link("/data/pkg/index.js", "/data/copy.js", false)
+        .await
+        .unwrap();
+    let original = storage.stat("/data/pkg/index.js").await.unwrap();
+    let copy = storage.stat("/data/copy.js").await.unwrap();
+    assert_eq!((original.links, copy.links), (2, 2));
+    assert!(original.inode.is_some());
+    assert_eq!(original.inode, copy.inode);
+    storage.append("/data/copy.js", b" two").await.unwrap();
+    assert_eq!(
+        storage.read("/data/pkg/index.js").await.unwrap(),
+        b"one two"
+    );
+    // Either name goes without the other.
+    storage.delete("/data/pkg/index.js").await.unwrap();
+    assert_eq!(storage.stat("/data/copy.js").await.unwrap().links, 1);
+    assert_eq!(storage.read("/data/copy.js").await.unwrap(), b"one two");
+    storage
+        .hard_link("/data/copy.js", "/data/pkg/index.js", false)
+        .await
+        .unwrap();
+    // Renaming one name over the other changes nothing: they are one file.
+    storage
+        .rename("/data/copy.js", "/data/pkg/index.js")
+        .await
+        .unwrap();
+    assert_eq!(storage.stat("/data/copy.js").await.unwrap().links, 2);
+
+    // A symbolic link, followed by all but what acts on the link itself.
+    storage.mkdir("/data/node_modules").await.unwrap();
+    storage
+        .symlink("../pkg", "/data/node_modules/pkg")
+        .await
+        .unwrap();
+    let link = storage.lstat("/data/node_modules/pkg").await.unwrap();
+    assert!(link.is_symlink && !link.is_dir);
+    assert_eq!((link.size, link.links), (6, 1));
+    assert!(storage.stat("/data/node_modules/pkg").await.unwrap().is_dir);
+    let identity = storage.identity("/data/node_modules/pkg").await.unwrap();
+    assert!(identity.is_symlink);
+    assert_eq!(identity.inode, link.inode);
+    assert_eq!(
+        storage.read_link("/data/node_modules/pkg").await.unwrap(),
+        "../pkg"
+    );
+    assert_eq!(
+        storage
+            .read("/data/node_modules/pkg/index.js")
+            .await
+            .unwrap(),
+        b"one two"
+    );
+    let listed = storage.list("/data/node_modules").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].metadata.is_symlink && !listed[0].metadata.is_dir);
+    // A link can have a second name too, or what it leads to can.
+    storage
+        .symlink("pkg/index.js", "/data/to-index")
+        .await
+        .unwrap();
+    storage
+        .hard_link("/data/to-index", "/data/link-copy", false)
+        .await
+        .unwrap();
+    let link_copy = storage.lstat("/data/link-copy").await.unwrap();
+    assert!(link_copy.is_symlink);
+    assert_eq!(link_copy.links, 2);
+    storage
+        .hard_link("/data/to-index", "/data/file-copy", true)
+        .await
+        .unwrap();
+    assert!(!storage.lstat("/data/file-copy").await.unwrap().is_symlink);
+    assert_eq!(storage.stat("/data/copy.js").await.unwrap().links, 3);
+    // Removing a link leaves what it led to.
+    storage.delete("/data/link-copy").await.unwrap();
+    assert_eq!(storage.read("/data/to-index").await.unwrap(), b"one two");
+
+    // An absolute target is a path in the sandbox: one on the disk reads
+    // back as it was made, and one outside it can't be made.
+    storage
+        .symlink("/data/pkg/index.js", "/data/absolute")
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.read_link("/data/absolute").await.unwrap(),
+        "/data/pkg/index.js"
+    );
+    assert_eq!(storage.read("/data/absolute").await.unwrap(), b"one two");
+    storage.symlink("/data", "/data/root").await.unwrap();
+    assert_eq!(storage.read_link("/data/root").await.unwrap(), "/data");
+    assert!(storage.stat("/data/root").await.unwrap().is_dir);
+
+    // What can't be.
+    let kind = |result: Result<(), VfsError>| std::mem::discriminant(&result.unwrap_err());
+    let is = |error: VfsError| std::mem::discriminant(&error);
+    let denied = is(VfsError::PermissionDenied(String::new()));
+    for outside in ["/etc/passwd", "/database", "/"] {
+        assert_eq!(
+            kind(storage.symlink(outside, "/data/out").await),
+            denied,
+            "{outside}"
+        );
+    }
+    assert_eq!(
+        kind(storage.hard_link("/data/pkg", "/data/pkg2", false).await),
+        denied
+    );
+    let exists = is(VfsError::AlreadyExists(String::new()));
+    assert_eq!(
+        kind(
+            storage
+                .hard_link("/data/copy.js", "/data/to-index", false)
+                .await
+        ),
+        exists
+    );
+    assert_eq!(kind(storage.symlink("x", "/data/copy.js").await), exists);
+    assert_eq!(
+        kind(storage.read_link("/data/copy.js").await.map(drop)),
+        is(VfsError::InvalidPath(String::new()))
+    );
+    assert_eq!(
+        kind(storage.read_link("/data/nope").await.map(drop)),
+        is(VfsError::NotFound(String::new()))
+    );
+    storage.symlink("loop-b", "/data/loop-a").await.unwrap();
+    storage.symlink("loop-a", "/data/loop-b").await.unwrap();
+    assert_eq!(
+        kind(storage.read("/data/loop-a").await.map(drop)),
+        is(VfsError::Loop(String::new()))
+    );
+    sound(storage.check(true).await.unwrap());
+
+    // All of it is there for the next run.
+    let root = finish(&storage).await.unwrap();
+    let storage = open_disk(&objects, root).await;
+    assert_eq!(
+        storage.read_link("/data/node_modules/pkg").await.unwrap(),
+        "../pkg"
+    );
+    let copy = storage.stat("/data/copy.js").await.unwrap();
+    assert_eq!(copy.links, 3);
+    assert_eq!(
+        storage.stat("/data/file-copy").await.unwrap().inode,
+        copy.inode
+    );
+    assert_eq!(
+        storage.read_link("/data/absolute").await.unwrap(),
+        "/data/pkg/index.js"
+    );
+}
+
 #[tokio::test]
 async fn a_run_lands_a_version_the_next_run_opens() {
     let objects = Arc::new(MemoryObjects::new());
@@ -1217,6 +1381,133 @@ async fn a_program_reads_and_writes_files_on_a_disk() {
         run(&storage, &["ls", "/data"]).await,
         (0, "a.txt\nbig\nlock\nsub".into())
     );
+}
+
+/// A program makes and follows links on a disk through wasi-libc as pnpm
+/// does: a package's files hard links to a store's, its directory a
+/// relative symbolic link, `lstat` and `O_NOFOLLOW` to tell the links from
+/// what they lead to, and link counts and inode numbers to tell files
+/// apart.
+#[tokio::test]
+async fn a_program_links_files_on_a_disk() {
+    let objects = Arc::new(MemoryObjects::new());
+    let storage = new_disk(&objects).await;
+    storage.mkdir("/data/pkg").await.unwrap();
+    storage
+        .write("/data/pkg/index.js", b"exports.one = 1")
+        .await
+        .unwrap();
+    let ok = || (0, "ok".to_string());
+
+    // A hard link: one file, the same number and two names under each name.
+    assert_eq!(
+        run(
+            &storage,
+            &["link", "/data/pkg/index.js", "/data/pkg/hard.js"]
+        )
+        .await,
+        ok()
+    );
+    let (code, index) = run(&storage, &["stat", "/data/pkg/index.js"]).await;
+    assert!(code == 0 && index.starts_with("file 2 "), "{index}");
+    assert_eq!(
+        run(&storage, &["lstat", "/data/pkg/hard.js"]).await,
+        (0, index.clone())
+    );
+
+    // A symbolic link to a directory, relative as pnpm makes them.
+    assert_eq!(run(&storage, &["mkdir", "/data/node_modules"]).await, ok());
+    assert_eq!(
+        run(&storage, &["symlink", "../pkg", "/data/node_modules/pkg"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(&storage, &["readlink", "/data/node_modules/pkg"]).await,
+        (0, "../pkg".into())
+    );
+    let (_, link) = run(&storage, &["lstat", "/data/node_modules/pkg"]).await;
+    assert!(link.starts_with("symlink 1 "), "{link}");
+    let (_, dir) = run(&storage, &["stat", "/data/node_modules/pkg"]).await;
+    assert!(dir.starts_with("dir "), "{dir}");
+    // The link's number is its own, not its directory's. (`stat` through
+    // it has the link's number too with wasi-libc before
+    // WebAssembly/wasi-libc#914, which asks for it without following.)
+    let (_, target) = run(&storage, &["lstat", "/data/pkg"]).await;
+    assert!(target.starts_with("dir "), "{target}");
+    assert_ne!(link.rsplit(' ').next(), target.rsplit(' ').next());
+    assert_eq!(
+        run(&storage, &["read", "/data/node_modules/pkg/index.js"]).await,
+        (0, "exports.one = 1".into())
+    );
+    assert_eq!(
+        run(&storage, &["stat", "/data/node_modules/pkg/hard.js"]).await,
+        (0, index)
+    );
+    assert_eq!(
+        run(&storage, &["realpath", "/data/node_modules/pkg/hard.js"]).await,
+        (0, "/data/pkg/hard.js".into())
+    );
+    // `O_NOFOLLOW` refuses the link, and opens anything else.
+    assert_eq!(
+        run(&storage, &["nofollow", "/data/node_modules/pkg"]).await,
+        (1, "error: FilesystemLoop".into())
+    );
+    assert_eq!(
+        run(&storage, &["nofollow", "/data/pkg/index.js"]).await,
+        ok()
+    );
+
+    // An absolute link, and one that leads nowhere: a directory with it in
+    // it still lists, each entry with the kind it is, and making a file
+    // there exclusively finds the link.
+    assert_eq!(
+        run(
+            &storage,
+            &["symlink", "/data/pkg/index.js", "/data/absolute"]
+        )
+        .await,
+        ok()
+    );
+    assert_eq!(
+        run(&storage, &["read", "/data/absolute"]).await,
+        (0, "exports.one = 1".into())
+    );
+    assert_eq!(
+        run(&storage, &["readlink", "/data/absolute"]).await,
+        (0, "/data/pkg/index.js".into())
+    );
+    assert_eq!(
+        run(&storage, &["symlink", "/etc/passwd", "/data/out"]).await,
+        (1, "error: PermissionDenied".into())
+    );
+    assert_eq!(
+        run(&storage, &["symlink", "nowhere", "/data/dangling"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(&storage, &["types", "/data"]).await,
+        (
+            0,
+            "absolute symlink\ndangling symlink\nnode_modules dir\npkg dir".into()
+        )
+    );
+    assert_eq!(
+        run(&storage, &["excl", "/data/dangling"]).await,
+        (1, "error: AlreadyExists".into())
+    );
+
+    // Removing a tree removes the links in it, not what they lead to, and
+    // removing a name leaves the file its others.
+    assert_eq!(run(&storage, &["rmtree", "/data/node_modules"]).await, ok());
+    assert!(!storage.exists("/data/node_modules").await.unwrap());
+    assert_eq!(
+        storage.read("/data/pkg/index.js").await.unwrap(),
+        b"exports.one = 1"
+    );
+    assert_eq!(run(&storage, &["rm", "/data/pkg/hard.js"]).await, ok());
+    let (_, index) = run(&storage, &["stat", "/data/pkg/index.js"]).await;
+    assert!(index.starts_with("file 1 "), "{index}");
+    sound(storage.check(true).await.unwrap());
 }
 
 #[tokio::test]

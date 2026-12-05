@@ -235,7 +235,8 @@ fn error(e: Errno) -> VfsError {
         Errno::NotDirectory => VfsError::NotDirectory(what),
         Errno::IsDirectory => VfsError::NotFile(what),
         Errno::NotEmpty => VfsError::DirectoryNotEmpty(what),
-        Errno::Invalid | Errno::Loop => VfsError::InvalidPath(what),
+        Errno::Invalid => VfsError::InvalidPath(what),
+        Errno::Loop => VfsError::Loop(what),
         Errno::NotPermitted => VfsError::PermissionDenied(what),
         Errno::NameTooLong => VfsError::NameTooLong(what),
         Errno::NoSpace | Errno::TooBig => {
@@ -267,7 +268,10 @@ fn nanos(time: SystemTime) -> u64 {
 fn metadata(attr: &Attr) -> Metadata {
     Metadata {
         is_dir: attr.kind == Kind::Directory,
+        is_symlink: attr.kind == Kind::Symlink,
         size: attr.size,
+        links: u64::from(attr.links),
+        inode: Some(attr.node),
         created: time(attr.created),
         modified: time(attr.modified),
         accessed: time(attr.accessed),
@@ -322,8 +326,9 @@ impl<B: GuestFsBacking> Mounted<B> {
         }
     }
 
-    async fn stat(&mut self, path: &str) -> VfsResult<Attr> {
-        call!(self, |fs, store| fs.call_stat(store, ROOT, path, true))
+    /// What is at `path`, through a link at its end if `follow`.
+    async fn stat(&mut self, path: &str, follow: bool) -> VfsResult<Attr> {
+        call!(self, |fs, store| fs.call_stat(store, ROOT, path, follow))
     }
 
     async fn read_at(&mut self, path: &str, offset: u64, len: u64) -> VfsResult<Vec<u8>> {
@@ -331,7 +336,7 @@ impl<B: GuestFsBacking> Mounted<B> {
         // read of it is held here: asked for more than a read may return,
         // find out first how much there is.
         if len > self.max_read {
-            let size = self.stat(path).await?.size;
+            let size = self.stat(path, true).await?.size;
             if size.saturating_sub(offset).min(len) > self.max_read {
                 return Err(VfsError::Storage(
                     "the file is too large to read at once".to_string(),
@@ -534,6 +539,13 @@ pub struct Unmounted<B> {
 ///
 /// The files are at their guest paths below `mount_path`, as for any
 /// storage that is mounted: mount it with a volume mount at the same path.
+///
+/// Symbolic and hard links are the filesystem's own
+/// ([`symlink`](VfsStorage::symlink), [`hard_link`](VfsStorage::hard_link)),
+/// and lead nowhere outside it: the guest follows a link from its
+/// directory, or an absolute one from the filesystem's root. So an absolute
+/// target is kept without the mount point, one outside the mount can't be
+/// made, and `..` stops at the root.
 ///
 /// A run's changes have not reached the backing until
 /// [`sync`](Self::sync) or [`unmount`](Self::unmount).
@@ -739,6 +751,38 @@ impl<B: GuestFsBacking> GuestFsStorage<B> {
         rest.map(|rest| rest.trim_start_matches('/').to_string())
             .ok_or_else(|| VfsError::NotFound("outside the filesystem".to_string()))
     }
+
+    /// A link's target as the guest keeps it.
+    ///
+    /// A relative target is kept as it is. An absolute one is a path in the
+    /// sandbox, but the guest follows it from the filesystem's root,
+    /// wherever that is mounted: so one inside the mount loses the mount
+    /// point, and one outside it, which the guest would follow to somewhere
+    /// else, can't be made.
+    fn target_inside(&self, target: &str) -> VfsResult<String> {
+        if !target.starts_with('/') || self.mount_path == "/" {
+            return Ok(target.to_string());
+        }
+        match target.strip_prefix(self.mount_path.as_str()) {
+            Some("") => Ok("/".to_string()),
+            Some(rest) if rest.starts_with('/') => Ok(rest.to_string()),
+            _ => Err(VfsError::PermissionDenied(
+                "a symbolic link out of the filesystem".to_string(),
+            )),
+        }
+    }
+
+    /// A target the guest keeps, as the sandbox reads it: an absolute one
+    /// is from the mount point (see [`target_inside`](Self::target_inside)).
+    fn target_outside(&self, target: String) -> String {
+        if !target.starts_with('/') || self.mount_path == "/" {
+            return target;
+        }
+        match target.as_str() {
+            "/" => self.mount_path.clone(),
+            _ => format!("{}{target}", self.mount_path),
+        }
+    }
 }
 
 /// A mount path without a trailing slash.
@@ -858,8 +902,16 @@ impl<B: GuestFsBacking> VfsStorage for GuestFsStorage<B> {
 
     async fn stat(&self, path: &str) -> VfsResult<Metadata> {
         let path = self.inside(path)?;
-        self.run(|mounted| Box::pin(async move { Ok(metadata(&mounted.stat(&path).await?)) }))
+        self.run(|mounted| Box::pin(async move { Ok(metadata(&mounted.stat(&path, true).await?)) }))
             .await
+    }
+
+    async fn lstat(&self, path: &str) -> VfsResult<Metadata> {
+        let path = self.inside(path)?;
+        self.run(|mounted| {
+            Box::pin(async move { Ok(metadata(&mounted.stat(&path, false).await?)) })
+        })
+        .await
     }
 
     async fn mkdir(&self, path: &str) -> VfsResult<()> {
@@ -896,6 +948,42 @@ impl<B: GuestFsBacking> VfsStorage for GuestFsStorage<B> {
             Box::pin(async move {
                 call!(mounted, |fs, store| fs
                     .call_rename(store, ROOT, &from, ROOT, &to))
+            })
+        })
+        .await
+    }
+
+    async fn symlink(&self, target: &str, path: &str) -> VfsResult<()> {
+        let (target, path) = (self.target_inside(target)?, self.inside(path)?);
+        self.run(|mounted| {
+            Box::pin(async move {
+                call!(mounted, |fs, store| fs
+                    .call_make_symlink(store, &target, ROOT, &path))
+                .map(drop)
+            })
+        })
+        .await
+    }
+
+    async fn read_link(&self, path: &str) -> VfsResult<String> {
+        let path = self.inside(path)?;
+        let target = self
+            .run(|mounted| {
+                Box::pin(async move {
+                    call!(mounted, |fs, store| fs
+                        .call_read_symlink(store, ROOT, &path))
+                })
+            })
+            .await?;
+        Ok(self.target_outside(target))
+    }
+
+    async fn hard_link(&self, from: &str, to: &str, follow: bool) -> VfsResult<()> {
+        let (from, to) = (self.inside(from)?, self.inside(to)?);
+        self.run(move |mounted| {
+            Box::pin(async move {
+                call!(mounted, |fs, store| fs
+                    .call_link(store, ROOT, &from, follow, ROOT, &to))
             })
         })
         .await

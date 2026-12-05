@@ -10,9 +10,20 @@
 //!   file reads.
 //! - `appendn PATH TAG N`: append N lines `TAG-<i>`, one write each, then
 //!   print `ok`.
+//! - `symlink TARGET PATH`, `link FROM TO`: make a symbolic link (libc's
+//!   `symlink`) or a hard link (`std::fs::hard_link`), then print `ok`.
+//! - `readlink PATH`, `realpath PATH`: print the link's target, or the path
+//!   with every link in it resolved (`std::fs::canonicalize`).
+//! - `stat PATH`, `lstat PATH`: print `<kind> <links> <inode>` from libc's
+//!   `stat` or `lstat`, the kind `dir`, `file`, `symlink` or `other`.
+//! - `types PATH`: print `<name> <kind>` for each entry, sorted, the kind
+//!   as the directory listing gives it.
+//! - `nofollow PATH`: open PATH with `O_NOFOLLOW`, then print `ok`.
+//! - `rmtree PATH`: `std::fs::remove_dir_all`, then print `ok`.
 //!
 //! A failure prints `error: <io::ErrorKind>` and exits 1.
 
+use std::ffi::CString;
 use std::io::Write;
 
 fn main() {
@@ -58,6 +69,19 @@ fn main() {
             Ok(out)
         }),
         ["fill", path, bytes] => fill(path, bytes.parse().unwrap_or(0)),
+        ["symlink", target, path] => symlink(target, path).map(|()| "ok".to_string()),
+        ["link", from, to] => std::fs::hard_link(from, to).map(|()| "ok".to_string()),
+        ["readlink", path] => {
+            std::fs::read_link(path).map(|target| target.to_string_lossy().into_owned())
+        }
+        ["realpath", path] => {
+            std::fs::canonicalize(path).map(|path| path.to_string_lossy().into_owned())
+        }
+        ["stat", path] => stat(path, true),
+        ["lstat", path] => stat(path, false),
+        ["types", path] => types(path),
+        ["nofollow", path] => nofollow(path).map(|()| "ok".to_string()),
+        ["rmtree", path] => std::fs::remove_dir_all(path).map(|()| "ok".to_string()),
         _ => {
             eprintln!("usage: see src/main.rs");
             std::process::exit(2);
@@ -70,6 +94,76 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+fn c_path(path: &str) -> std::io::Result<CString> {
+    CString::new(path).map_err(|_| std::io::ErrorKind::InvalidInput.into())
+}
+
+fn symlink(target: &str, path: &str) -> std::io::Result<()> {
+    let (target, path) = (c_path(target)?, c_path(path)?);
+    // SAFETY: both are NUL-terminated and live for the call.
+    match unsafe { libc::symlink(target.as_ptr(), path.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+fn stat(path: &str, follow: bool) -> std::io::Result<String> {
+    let path = c_path(path)?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the path is NUL-terminated and `st` is a `stat` to fill.
+    let status = unsafe {
+        match follow {
+            true => libc::stat(path.as_ptr(), st.as_mut_ptr()),
+            false => libc::lstat(path.as_ptr(), st.as_mut_ptr()),
+        }
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so it filled `st`.
+    let st = unsafe { st.assume_init() };
+    let kind = match st.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => "dir",
+        libc::S_IFREG => "file",
+        libc::S_IFLNK => "symlink",
+        _ => "other",
+    };
+    Ok(format!("{kind} {} {}", st.st_nlink, st.st_ino))
+}
+
+fn types(path: &str) -> std::io::Result<String> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let kind = if kind.is_symlink() {
+            "symlink"
+        } else if kind.is_dir() {
+            "dir"
+        } else if kind.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        entries.push(format!("{} {kind}", entry.file_name().to_string_lossy()));
+    }
+    entries.sort();
+    Ok(entries.join("\n"))
+}
+
+fn nofollow(path: &str) -> std::io::Result<()> {
+    let path = c_path(path)?;
+    // SAFETY: the path is NUL-terminated; nothing is created, so no mode is
+    // passed.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened here.
+    unsafe { libc::close(fd) };
+    Ok(())
 }
 
 fn fill(path: &str, bytes: usize) -> std::io::Result<String> {
