@@ -274,6 +274,65 @@ async fn the_shell_and_its_commands_work_in_a_disk() {
     assert_eq!(finish(&storage).await, None);
 }
 
+/// The shell and its commands on a disk with links in it, as pnpm leaves
+/// one: a link to a directory is followed where a path goes through it,
+/// copied as a link, and removed without what it leads to, and `cp -l`
+/// gives a file a second name.
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn the_shell_and_its_commands_handle_links_in_a_disk() {
+    let objects = Arc::new(MemoryObjects::new());
+    let storage = mount(&objects, None).await;
+    storage.mkdir("/workspace/pkg").await.unwrap();
+    storage
+        .write("/workspace/pkg/index.js", b"one\n")
+        .await
+        .unwrap();
+    storage.mkdir("/workspace/node_modules").await.unwrap();
+    storage
+        .symlink("../pkg", "/workspace/node_modules/pkg")
+        .await
+        .unwrap();
+    let sandbox = Sandbox::embedded()
+        .shell()
+        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            "cd /workspace\n\
+             readlink node_modules/pkg\n\
+             realpath node_modules/pkg/index.js\n\
+             cat node_modules/pkg/index.js\n\
+             test -L node_modules/pkg && test -d node_modules/pkg && echo a link to a dir\n\
+             cp -l pkg/index.js pkg/copy.js\n\
+             echo two >> pkg/copy.js\n\
+             cat pkg/index.js\n\
+             cp -r node_modules copied && readlink copied/pkg\n\
+             rm -r node_modules copied\n\
+             ls\n\
+             ls pkg",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "../pkg\n\
+         /workspace/pkg/index.js\n\
+         one\n\
+         a link to a dir\n\
+         one\ntwo\n\
+         ../pkg\n\
+         pkg\n\
+         copy.js\nindex.js\n"
+    );
+    let index = storage.stat("/workspace/pkg/index.js").await.unwrap();
+    let copy = storage.stat("/workspace/pkg/copy.js").await.unwrap();
+    assert_eq!((index.links, index.inode), (2, copy.inode));
+    drop(sandbox);
+    assert!(storage.check(true).await.unwrap().is_empty());
+}
+
 /// git (ERYX_TEST_GIT_WASM: eryx-commands' C git with HTTPS) clones a
 /// repository from GitHub into a disk, and the next run greps it there.
 ///
@@ -383,4 +442,105 @@ async fn git_clones_into_a_disk() {
     let git_grep: u64 = lines.next().unwrap().trim().parse().unwrap();
     // grep also reads .git; git grep, the files git tracks.
     assert!(git_grep > 0 && grep >= git_grep, "{found}");
+}
+
+/// pnpm (ERYX_TEST_PNPM_WASM: eryx-recipes' `eryx:pnpm`, a WASI 0.3 command
+/// with cooperative threads) installs from the npm registry into a disk
+/// with its defaults, as on a local one: its store goes on the disk, as the
+/// place its project can hard link from (pnpm finds that by trying), each
+/// package's files are hard links to the store's, and each dependency is a
+/// symbolic link into `node_modules/.pnpm`. The next run installs from that
+/// store, downloading nothing. (It still asks the registry: pnpm checks a
+/// lockfile against its supply-chain policies there.)
+///
+/// ```sh
+/// ERYX_TEST_PNPM_WASM=pnpm.wasm cargo nextest run -p eryx \
+///     --features embedded,shell,unstable-vfs --test disk_storage --run-ignored only
+/// ```
+#[cfg(feature = "shell")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ERYX_TEST_PNPM_WASM and the network"]
+async fn pnpm_installs_into_a_disk() {
+    use eryx::{ChildNetwork, Command, NetConfig};
+
+    let pnpm = std::env::var_os("ERYX_TEST_PNPM_WASM").expect("ERYX_TEST_PNPM_WASM");
+    // Compiled once: the runs share it.
+    let pnpm = Command::from_file(pnpm).unwrap();
+    let run = async |storage: &Arc<GuestFsStorage<Disk>>, script: &str| {
+        let sandbox = Sandbox::embedded()
+            .shell()
+            .with_command("pnpm", pnpm.clone())
+            .with_network(NetConfig::default().allow_host("registry.npmjs.org"))
+            .with_child_network(ChildNetwork::Inherit)
+            .with_resource_limits(
+                eryx::ResourceLimits::default()
+                    .with_execution_timeout(Some(std::time::Duration::from_secs(600))),
+            )
+            .with_volume(VolumeMount::storage("/workspace", storage.clone()))
+            .build()
+            .unwrap();
+        let script = format!("export HOME=/tmp; cd /workspace/app && {script}");
+        let out = match sandbox.execute(&script).await {
+            Ok(out) => out,
+            Err(e) => panic!("{e}"),
+        };
+        let printed = format!(
+            "{}{}",
+            out.stdout_utf8().unwrap(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("{printed}");
+        printed
+    };
+
+    let objects = Arc::new(MemoryObjects::new());
+    let storage = mount(&objects, None).await;
+    storage.mkdir("/workspace/app").await.unwrap();
+    let manifest = br#"{"name":"app","version":"0.0.0","private":true}"#;
+    storage
+        .write("/workspace/app/package.json", manifest)
+        .await
+        .unwrap();
+    let printed = run(&storage, "pnpm add --ignore-scripts is-odd@3.0.1").await;
+    assert!(printed.contains("+ is-odd 3.0.1"), "{printed}");
+
+    // The dependency is a link to its package in the virtual store, and its
+    // own dependency a link beside it there.
+    let modules = "/workspace/app/node_modules";
+    let link = async |path: &str| storage.read_link(&format!("{modules}/{path}")).await;
+    assert_eq!(
+        link("is-odd").await.unwrap(),
+        ".pnpm/is-odd@3.0.1/node_modules/is-odd"
+    );
+    assert_eq!(
+        link(".pnpm/is-odd@3.0.1/node_modules/is-number")
+            .await
+            .unwrap(),
+        "../../is-number@6.0.0/node_modules/is-number"
+    );
+    // A package's file is a second name of the store's: one copy of it.
+    let index = format!("{modules}/is-odd/index.js");
+    let installed = storage.stat(&index).await.unwrap();
+    assert_eq!(installed.links, 2);
+    assert!(storage.stat("/workspace/.pnpm-store").await.unwrap().is_dir);
+    eprintln!("usage: {:?}", storage.usage().await.unwrap());
+    let problems = storage.check(true).await.unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let root = finish(&storage)
+        .await
+        .expect("the install changed the disk");
+
+    // The next run installs from the store it finds on the disk: the same
+    // files, linked again.
+    let storage = mount(&objects, Some(root)).await;
+    let printed = run(
+        &storage,
+        "rm -r node_modules && pnpm install --frozen-lockfile --ignore-scripts",
+    )
+    .await;
+    assert!(printed.contains("reused 2, downloaded 0"), "{printed}");
+    let reinstalled = storage.stat(&index).await.unwrap();
+    assert_eq!(reinstalled.links, 2);
+    assert_eq!(reinstalled.inode, installed.inode);
+    assert!(storage.check(true).await.unwrap().is_empty());
 }

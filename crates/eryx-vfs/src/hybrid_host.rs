@@ -103,19 +103,24 @@ fn dir_flags(perms: DirPerms) -> types::DescriptorFlags {
     flags
 }
 
-/// Convert VFS metadata to hybrid WASI DescriptorStat.
-fn vfs_metadata_to_stat(meta: &crate::storage::Metadata) -> types::DescriptorStat {
-    let dtype = if meta.is_dir {
+/// What kind of object VFS metadata describes.
+fn vfs_descriptor_type(meta: &crate::storage::Metadata) -> types::DescriptorType {
+    if meta.is_dir {
         types::DescriptorType::Directory
+    } else if meta.is_symlink {
+        types::DescriptorType::SymbolicLink
     } else {
         types::DescriptorType::RegularFile
-    };
+    }
+}
 
+/// Convert VFS metadata to hybrid WASI DescriptorStat.
+fn vfs_metadata_to_stat(meta: &crate::storage::Metadata) -> types::DescriptorStat {
     let time = |t| Some(crate::wasi_impl::systemtime_to_datetime(t));
 
     types::DescriptorStat {
-        type_: dtype,
-        link_count: 1,
+        type_: vfs_descriptor_type(meta),
+        link_count: meta.links,
         size: meta.size,
         data_access_timestamp: time(meta.accessed),
         data_modification_timestamp: time(meta.modified),
@@ -381,13 +386,14 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for HybridVfsState<'
 
     async fn link_at(
         &mut self,
-        _fd: Resource<HybridDescriptor>,
-        _old_path_flags: types::PathFlags,
-        _old_path: String,
-        _new_descriptor: Resource<HybridDescriptor>,
-        _new_path: String,
+        fd: Resource<HybridDescriptor>,
+        old_path_flags: types::PathFlags,
+        old_path: String,
+        new_descriptor: Resource<HybridDescriptor>,
+        new_path: String,
     ) -> HybridFsResult<()> {
-        link_at_now()
+        self.link_at_op(&fd, old_path_flags, old_path, &new_descriptor, new_path)?
+            .await
     }
 
     async fn open_at(
@@ -440,10 +446,10 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for HybridVfsState<'
     async fn symlink_at(
         &mut self,
         fd: Resource<HybridDescriptor>,
-        _src_path: String,
-        _dest_path: String,
+        src_path: String,
+        dest_path: String,
     ) -> HybridFsResult<()> {
-        self.symlink_at_now(&fd)
+        self.symlink_at_op(&fd, src_path, dest_path)?.await
     }
 
     async fn unlink_file_at(
@@ -503,11 +509,6 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for HybridVfsState<'
     ) -> HybridFsResult<types::MetadataHashValue> {
         self.metadata_hash_at_op(&fd, path_flags, path)?.await
     }
-}
-
-/// Hard links are not supported in the hybrid VFS.
-pub(crate) fn link_at_now() -> HybridFsResult<()> {
-    Err(crate::VfsError::PermissionDenied("hard links not supported".to_string()).into())
 }
 
 /// The error for changing anything in the read-only root.
@@ -937,7 +938,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     pub(crate) fn stat_at_op(
         &mut self,
         fd: &Resource<HybridDescriptor>,
-        _path_flags: types::PathFlags,
+        path_flags: types::PathFlags,
         path: String,
     ) -> HybridFsResult<Op<types::DescriptorStat>> {
         let descriptor = self.table.get(fd)?;
@@ -948,8 +949,12 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 }
                 let full_path = vfs_desc.resolve_path(&path)?;
                 let storage = self.ctx.storage_for(vfs_desc).clone();
+                let follow = path_flags.contains(types::PathFlags::SYMLINK_FOLLOW);
                 Ok(op(async move {
-                    let meta = storage.stat(&full_path).await?;
+                    let meta = match follow {
+                        true => storage.stat(&full_path).await?,
+                        false => storage.lstat(&full_path).await?,
+                    };
                     Ok(vfs_metadata_to_stat(&meta))
                 }))
             }
@@ -967,7 +972,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         self.with_mount(index, |s, fd| s.stat_op(fd))
                     }
                     RootEntry::Mount { index, rest } => {
-                        self.with_mount(index, |s, fd| s.stat_at_op(fd, _path_flags, rest))
+                        self.with_mount(index, |s, fd| s.stat_at_op(fd, path_flags, rest))
                     }
                     RootEntry::Directory => Ok(done(synthetic_dir_stat())),
                     RootEntry::Device(_) => Ok(done(device_stat())),
@@ -1042,7 +1047,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     pub(crate) fn open_at_op(
         &mut self,
         fd: &Resource<HybridDescriptor>,
-        _path_flags: types::PathFlags,
+        path_flags: types::PathFlags,
         path: String,
         oflags: types::OpenFlags,
         flags: types::DescriptorFlags,
@@ -1056,6 +1061,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
 
                 let full_path = vfs_desc.resolve_path(&path)?;
                 let is_directory = oflags.contains(types::OpenFlags::DIRECTORY);
+                let follow = path_flags.contains(types::PathFlags::SYMLINK_FOLLOW);
 
                 // The requested file access must be within what the preopen
                 // grants.
@@ -1082,6 +1088,16 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 }
                 let vfs_desc = vfs_desc.clone();
                 Ok(op(async move {
+                    // Without `symlink-follow` (`O_NOFOLLOW`), a link at the
+                    // end of the path is refused rather than opened through.
+                    if !follow
+                        && storage
+                            .lstat(&full_path)
+                            .await
+                            .is_ok_and(|meta| meta.is_symlink)
+                    {
+                        return Err(crate::VfsError::Loop(full_path).into());
+                    }
                     if is_directory {
                         if !storage.exists(&full_path).await? {
                             return Err(crate::VfsError::NotFound(full_path).into());
@@ -1101,10 +1117,16 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         // concurrent `CREATE|EXCLUSIVE` opens (lockfiles) can't
                         // both succeed.
                         let created = if replace {
-                            // Replace the old contents, which open
-                            // descriptors still use.
-                            storage.write(&full_path, &[]).await?;
-                            true
+                            // A new file takes the name. The old one goes
+                            // rather than being emptied, which would empty
+                            // the file under its other names too (or a
+                            // link's target); the open descriptors, which
+                            // find their file by path, see the new one.
+                            match storage.delete(&full_path).await {
+                                Ok(()) | Err(crate::VfsError::NotFound(_)) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                            storage.create_file(&full_path, false).await?
                         } else if create && vfs_desc.dir_perms.contains(DirPerms::MUTATE) {
                             storage.create_file(&full_path, exclusive).await?
                         } else {
@@ -1273,7 +1295,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         Ok(done(descriptor))
                     }
                     RootEntry::Mount { index, rest } => self.with_mount(index, |s, fd| {
-                        s.open_at_op(fd, _path_flags, rest, oflags, flags)
+                        s.open_at_op(fd, path_flags, rest, oflags, flags)
                     }),
                     RootEntry::Directory if exclusive => {
                         Err(crate::VfsError::AlreadyExists(target).into())
@@ -1303,10 +1325,11 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         }
     }
 
-    /// Storage has no symlinks, so reading one there fails as it does for
-    /// any other kind of entry: `Invalid` (`EINVAL`) for a path that exists,
-    /// which is how `realpath` (`std::fs::canonicalize`) learns a component
-    /// isn't a link, and `NoEntry` for one that doesn't.
+    /// The target of a link, as its storage keeps it
+    /// ([`VfsStorage::read_link`]). Anything else fails: `Invalid`
+    /// (`EINVAL`) for a path that exists, which is how `realpath`
+    /// (`std::fs::canonicalize`) learns a component isn't a link, and
+    /// `NoEntry` for one that doesn't.
     pub(crate) fn readlink_at_op(
         &mut self,
         fd: &Resource<HybridDescriptor>,
@@ -1320,10 +1343,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 }
                 let full_path = vfs_desc.resolve_path(&path)?;
                 let storage = self.ctx.storage_for(vfs_desc).clone();
-                Ok(op(async move {
-                    storage.stat(&full_path).await?;
-                    Err(crate::VfsError::InvalidPath(full_path).into())
-                }))
+                Ok(op(async move { Ok(storage.read_link(&full_path).await?) }))
             }
             HybridDescriptor::RealDir { dir, .. } => {
                 let target = dir.dir.read_link(&path)?;
@@ -1512,22 +1532,113 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         }
     }
 
-    pub(crate) fn symlink_at_now(&mut self, fd: &Resource<HybridDescriptor>) -> HybridFsResult<()> {
+    /// Give the file at `old_path` under `fd` a second name, `new_path`
+    /// under `new_fd`: a hard link, which the storage makes if it has them
+    /// ([`VfsStorage::hard_link`]). Names in two storages are on two
+    /// filesystems, as for a rename: `EXDEV`, so a program that can copy
+    /// instead knows to.
+    pub(crate) fn link_at_op(
+        &mut self,
+        fd: &Resource<HybridDescriptor>,
+        old_path_flags: types::PathFlags,
+        old_path: String,
+        new_fd: &Resource<HybridDescriptor>,
+        new_path: String,
+    ) -> HybridFsResult<Op<()>> {
+        let old_descriptor = self.table.get(fd)?;
+        let new_descriptor = self.table.get(new_fd)?;
+        match (old_descriptor, new_descriptor) {
+            (HybridDescriptor::Vfs(old_vfs), HybridDescriptor::Vfs(new_vfs)) => {
+                if !old_vfs.is_dir || !new_vfs.is_dir {
+                    return Err(crate::VfsError::NotDirectory("descriptor".to_string()).into());
+                }
+                // As for a rename: the file can be changed through the new
+                // name as through the old, so both mounts must allow it.
+                if !old_vfs.dir_perms.contains(DirPerms::MUTATE)
+                    || !new_vfs.dir_perms.contains(DirPerms::MUTATE)
+                {
+                    return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
+                }
+                if old_vfs.storage != new_vfs.storage {
+                    return Err(
+                        crate::VfsError::CrossDevice("link between storages".to_string()).into(),
+                    );
+                }
+                let old_full = old_vfs.resolve_path(&old_path)?;
+                let new_full = new_vfs.resolve_path(&new_path)?;
+                // A name unlinked while its file is open is gone, though the
+                // storage keeps it for the open descriptors.
+                if self
+                    .ctx
+                    .open_files()
+                    .is_unlinked(old_vfs.storage, &old_full)
+                {
+                    return Err(crate::VfsError::NotFound(old_full).into());
+                }
+                let follow = old_path_flags.contains(types::PathFlags::SYMLINK_FOLLOW);
+                let storage = self.ctx.storage_for(old_vfs).clone();
+                Ok(op(async move {
+                    storage.hard_link(&old_full, &new_full, follow).await?;
+                    Ok(())
+                }))
+            }
+            // Nothing above the mounts can be linked to or from.
+            (HybridDescriptor::Synthetic { guest_path }, _)
+            | (_, HybridDescriptor::Synthetic { guest_path }) => Err(read_only(guest_path)),
+            (HybridDescriptor::RealFile { guest_path, .. }, _)
+            | (_, HybridDescriptor::RealFile { guest_path, .. }) => {
+                Err(crate::VfsError::NotDirectory(guest_path.clone()).into())
+            }
+            (HybridDescriptor::Device(device), _) | (_, HybridDescriptor::Device(device)) => {
+                Err(crate::VfsError::NotDirectory(device.path().to_owned()).into())
+            }
+            (HybridDescriptor::RealDir { .. }, HybridDescriptor::RealDir { .. }) => Err(
+                crate::VfsError::PermissionDenied("hard links not supported".to_string()).into(),
+            ),
+            // A storage and a host directory.
+            _ => Err(crate::VfsError::CrossDevice("link between filesystems".to_string()).into()),
+        }
+    }
+
+    /// Make a symbolic link at `path` under `fd` whose target is `target`,
+    /// which the storage makes if it has them ([`VfsStorage::symlink`]).
+    pub(crate) fn symlink_at_op(
+        &mut self,
+        fd: &Resource<HybridDescriptor>,
+        target: String,
+        path: String,
+    ) -> HybridFsResult<Op<()>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Vfs(_) => {
-                Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
+            HybridDescriptor::Vfs(vfs_desc) => {
+                if !vfs_desc.is_dir {
+                    return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
+                }
+                if !vfs_desc.dir_perms.contains(DirPerms::MUTATE) {
+                    return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
+                }
+                let full_path = vfs_desc.resolve_path(&path)?;
+                let storage = self.ctx.storage_for(vfs_desc).clone();
+                Ok(op(async move {
+                    storage.symlink(&target, &full_path).await?;
+                    Ok(())
+                }))
             }
             // Links written into a host directory would outlive the sandbox,
             // and host tools reading it later follow them, so the guest
-            // can't create any (as on VFS preopens).
+            // can't create any.
             HybridDescriptor::RealDir { .. } => {
                 Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
             }
             HybridDescriptor::RealFile { guest_path, .. } => {
                 Err(crate::VfsError::NotDirectory(guest_path.clone()).into())
             }
-            HybridDescriptor::Synthetic { guest_path } => Err(read_only(guest_path)),
+            HybridDescriptor::Synthetic { guest_path } => {
+                let dir = guest_path.clone();
+                self.root_mutation(&dir, &path, true, |s, fd, rest| {
+                    s.symlink_at_op(fd, target, rest)
+                })
+            }
             HybridDescriptor::Device(device) => {
                 Err(crate::VfsError::NotDirectory(device.path().to_owned()).into())
             }
@@ -1624,11 +1735,14 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
             HybridDescriptor::Vfs(vfs_desc) => {
+                // What the descriptor has open: through a link at the end of
+                // its path, which opening it followed.
                 let path = vfs_desc.path.clone();
+                let index = vfs_desc.storage;
                 let storage = self.ctx.storage_for(vfs_desc).clone();
                 Ok(op(async move {
-                    let meta = storage.identity(&path).await?;
-                    let hash = crate::wasi_impl::vfs_metadata_hash(&path, &meta);
+                    let meta = storage.stat(&path).await?;
+                    let hash = crate::wasi_impl::vfs_metadata_hash(index, &path, &meta);
                     Ok(types::MetadataHashValue {
                         lower: hash,
                         upper: 0,
@@ -1659,17 +1773,24 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     pub(crate) fn metadata_hash_at_op(
         &mut self,
         fd: &Resource<HybridDescriptor>,
-        _path_flags: types::PathFlags,
+        path_flags: types::PathFlags,
         path: String,
     ) -> HybridFsResult<Op<types::MetadataHashValue>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
             HybridDescriptor::Vfs(vfs_desc) => {
                 let full_path = vfs_desc.resolve_path(&path)?;
+                let index = vfs_desc.storage;
                 let storage = self.ctx.storage_for(vfs_desc).clone();
+                let follow = path_flags.contains(types::PathFlags::SYMLINK_FOLLOW);
                 Ok(op(async move {
-                    let meta = storage.identity(&full_path).await?;
-                    let hash = crate::wasi_impl::vfs_metadata_hash(&full_path, &meta);
+                    // An entry's own number (`lstat`, and each entry of a
+                    // directory read) needs only its identity.
+                    let meta = match follow {
+                        true => storage.stat(&full_path).await?,
+                        false => storage.identity(&full_path).await?,
+                    };
+                    let hash = crate::wasi_impl::vfs_metadata_hash(index, &full_path, &meta);
                     Ok(types::MetadataHashValue {
                         lower: hash,
                         upper: 0,
@@ -1695,7 +1816,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         self.with_mount(index, |s, fd| s.metadata_hash_op(fd))
                     }
                     RootEntry::Mount { index, rest } => {
-                        self.with_mount(index, |s, fd| s.metadata_hash_at_op(fd, _path_flags, rest))
+                        self.with_mount(index, |s, fd| s.metadata_hash_at_op(fd, path_flags, rest))
                     }
                     RootEntry::Directory | RootEntry::Device(_) => {
                         Ok(done(synthetic_hash(&target)))
@@ -1744,12 +1865,8 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                     Ok(vfs_entries
                         .into_iter()
                         .map(|e| types::DirectoryEntry {
+                            type_: vfs_descriptor_type(&e.metadata),
                             name: e.name,
-                            type_: if e.metadata.is_dir {
-                                types::DescriptorType::Directory
-                            } else {
-                                types::DescriptorType::RegularFile
-                            },
                         })
                         .collect())
                 }))

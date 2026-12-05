@@ -98,6 +98,7 @@ pub fn vfs_error_to_error_code(err: &crate::VfsError) -> types::ErrorCode {
         crate::VfsError::NameTooLong(_) => types::ErrorCode::NameTooLong,
         crate::VfsError::TooManyOpenFiles(_) => types::ErrorCode::Quota,
         crate::VfsError::InvalidPath(_) => types::ErrorCode::Invalid,
+        crate::VfsError::Loop(_) => types::ErrorCode::Loop,
         crate::VfsError::Io(_) => types::ErrorCode::Io,
         crate::VfsError::HostIo(err) => io_error_to_error_code(err),
         crate::VfsError::Storage(_) => types::ErrorCode::Io,

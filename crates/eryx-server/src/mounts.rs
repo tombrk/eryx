@@ -1481,7 +1481,10 @@ fn metadata(stat: &Stat) -> Metadata {
         .unwrap_or(SystemTime::UNIX_EPOCH);
     Metadata {
         is_dir: stat.is_dir,
+        is_symlink: false,
         size: stat.size,
+        links: 1,
+        inode: None,
         created: modified,
         modified,
         accessed: modified,

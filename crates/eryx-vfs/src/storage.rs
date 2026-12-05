@@ -16,8 +16,21 @@ use crate::error::{VfsError, VfsResult};
 pub struct Metadata {
     /// Whether this is a directory.
     pub is_dir: bool,
-    /// Size in bytes (0 for directories).
+    /// Whether this is a symbolic link. Only [`VfsStorage::lstat`],
+    /// [`VfsStorage::identity`] and listings describe one: everything else
+    /// follows it.
+    pub is_symlink: bool,
+    /// Size in bytes (0 for directories, the target's length for a symbolic
+    /// link).
     pub size: u64,
+    /// How many names it has (`st_nlink`): more than one for a file with
+    /// hard links. 1 in a storage without them.
+    pub links: u64,
+    /// Its number in the storage (`st_ino`), the same under each of its
+    /// names, for a storage that numbers its files. `None` for one that
+    /// knows them only by path, whose files the WASI layer tells apart by
+    /// path instead.
+    pub inode: Option<u64>,
     /// Creation time.
     pub created: SystemTime,
     /// Last modification time.
@@ -31,7 +44,10 @@ impl Default for Metadata {
         let now = SystemTime::now();
         Self {
             is_dir: false,
+            is_symlink: false,
             size: 0,
+            links: 1,
+            inode: None,
             created: now,
             modified: now,
             accessed: now,
@@ -67,6 +83,16 @@ pub struct DirEntry {
 /// Operations run on the sandbox's async fiber, which leaves host code about
 /// 512 KiB of stack. Implementations must not recurse deeply or put large
 /// buffers on the stack: overflowing the fiber aborts the whole process.
+///
+/// A storage may have symbolic and hard links ([`symlink`](Self::symlink),
+/// [`hard_link`](Self::hard_link)); by default it has neither. A path is
+/// followed through the symbolic links in it, and one at its end is
+/// followed too, except by the operations that act on the entry itself, as
+/// their POSIX counterparts do: [`lstat`](Self::lstat),
+/// [`identity`](Self::identity), [`read_link`](Self::read_link),
+/// [`delete`](Self::delete), [`rename`](Self::rename),
+/// [`rmdir`](Self::rmdir), [`mkdir`](Self::mkdir), `symlink`, `hard_link`
+/// without `follow`, and an exclusive [`create_file`](Self::create_file).
 #[async_trait]
 pub trait VfsStorage: Send + Sync {
     /// Downcasting hook for storage-specific operations (e.g. capturing an
@@ -160,14 +186,26 @@ pub trait VfsStorage: Send + Sync {
     /// Get file/directory metadata.
     async fn stat(&self, path: &str) -> VfsResult<Metadata>;
 
+    /// Get metadata for what is at `path` itself: a symbolic link there is
+    /// described, not followed, as by `lstat`.
+    ///
+    /// The default is [`stat`](Self::stat), which is the same thing in a
+    /// storage without symbolic links. A storage wrapping another forwards
+    /// it.
+    async fn lstat(&self, path: &str) -> VfsResult<Metadata> {
+        self.stat(path).await
+    }
+
     /// Get metadata only to tell what's at `path` apart from other files:
     /// the WASI layer hashes it into the inode number the guest sees, which
-    /// wasi-libc asks for each entry of a directory it reads. Only its
-    /// existence and kind reach the guest, so a storage that tracks what the
-    /// guest uses can count this apart from [`stat`](Self::stat). The
-    /// default is `stat`; a storage wrapping another forwards it.
+    /// wasi-libc asks for each entry of a directory it reads. A symbolic
+    /// link at `path` is not followed, as by [`lstat`](Self::lstat): an
+    /// entry's number is its own. Only what tells it apart reaches the
+    /// guest, not its size or times, so a storage that tracks what the guest
+    /// uses can count this apart from `lstat`. The default is `lstat`; a
+    /// storage wrapping another forwards it.
     async fn identity(&self, path: &str) -> VfsResult<Metadata> {
-        self.stat(path).await
+        self.lstat(path).await
     }
 
     /// Create a directory.
@@ -178,6 +216,54 @@ pub trait VfsStorage: Send + Sync {
 
     /// Rename/move a file or directory.
     async fn rename(&self, from: &str, to: &str) -> VfsResult<()>;
+
+    /// Make a symbolic link at `path` whose target is `target`. A relative
+    /// target is from the link's directory, and is resolved each time the
+    /// link is followed; what an absolute one names is the storage's to
+    /// say. [`AlreadyExists`](VfsError::AlreadyExists) if anything is at
+    /// `path`, a link included.
+    ///
+    /// The default refuses with
+    /// [`PermissionDenied`](VfsError::PermissionDenied): `EPERM`, POSIX's
+    /// answer from a filesystem without symbolic links.
+    async fn symlink(&self, target: &str, path: &str) -> VfsResult<()> {
+        let _ = target;
+        Err(VfsError::PermissionDenied(format!(
+            "symlink: {path}: symbolic links are not supported"
+        )))
+    }
+
+    /// The target of the symbolic link at `path`, as it was made.
+    ///
+    /// Anything else at `path` is [`InvalidPath`](VfsError::InvalidPath)
+    /// (`EINVAL`), which is how `realpath` tells a link from the rest. The
+    /// default, for a storage without symbolic links, says that of whatever
+    /// [`lstat`](Self::lstat) finds, and fails as `lstat` does where it
+    /// finds nothing.
+    async fn read_link(&self, path: &str) -> VfsResult<String> {
+        self.lstat(path).await?;
+        Err(VfsError::InvalidPath(format!(
+            "{path}: not a symbolic link"
+        )))
+    }
+
+    /// Give the file at `from` a second name, `to`: a hard link, so that the
+    /// two names are one file and a write through either shows through
+    /// both. With `follow`, a symbolic link at `from` is followed; without,
+    /// the link itself gets the name (`linkat` with and without
+    /// `AT_SYMLINK_FOLLOW`). [`AlreadyExists`](VfsError::AlreadyExists) if
+    /// anything is at `to`, [`PermissionDenied`](VfsError::PermissionDenied)
+    /// for a directory.
+    ///
+    /// The default refuses with `PermissionDenied`: `EPERM`, POSIX's answer
+    /// from a filesystem without hard links, on which tools that can copy
+    /// instead (pnpm, for one) do.
+    async fn hard_link(&self, from: &str, to: &str, follow: bool) -> VfsResult<()> {
+        let _ = (to, follow);
+        Err(VfsError::PermissionDenied(format!(
+            "hard_link: {from}: hard links are not supported"
+        )))
+    }
 
     /// Set the access and/or modification time of a file or directory;
     /// `None` leaves that time unchanged.
@@ -293,6 +379,10 @@ impl VfsStorage for ArcStorage {
         self.0.stat(path).await
     }
 
+    async fn lstat(&self, path: &str) -> VfsResult<Metadata> {
+        self.0.lstat(path).await
+    }
+
     async fn identity(&self, path: &str) -> VfsResult<Metadata> {
         self.0.identity(path).await
     }
@@ -307,6 +397,18 @@ impl VfsStorage for ArcStorage {
 
     async fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
         self.0.rename(from, to).await
+    }
+
+    async fn symlink(&self, target: &str, path: &str) -> VfsResult<()> {
+        self.0.symlink(target, path).await
+    }
+
+    async fn read_link(&self, path: &str) -> VfsResult<String> {
+        self.0.read_link(path).await
+    }
+
+    async fn hard_link(&self, from: &str, to: &str, follow: bool) -> VfsResult<()> {
+        self.0.hard_link(from, to, follow).await
     }
 
     async fn set_times(
@@ -391,7 +493,10 @@ impl StorageState {
             .unwrap_or_else(|| DirTimes::at(SystemTime::now()));
         Metadata {
             is_dir: true,
+            is_symlink: false,
             size: 0,
+            links: 1,
+            inode: None,
             created: times.created,
             modified: times.modified,
             accessed: times.accessed,
@@ -1206,7 +1311,10 @@ impl VfsStorage for InMemoryStorage {
                         name: rest.to_string(),
                         metadata: Metadata {
                             is_dir: false,
+                            is_symlink: false,
                             size: data.content.len() as u64,
+                            links: 1,
+                            inode: None,
                             created: data.created,
                             modified: data.modified,
                             accessed: data.accessed,
@@ -1241,7 +1349,10 @@ impl VfsStorage for InMemoryStorage {
         if let Some(data) = state.files.get(&path) {
             return Ok(Metadata {
                 is_dir: false,
+                is_symlink: false,
                 size: data.content.len() as u64,
+                links: 1,
+                inode: None,
                 created: data.created,
                 modified: data.modified,
                 accessed: data.accessed,

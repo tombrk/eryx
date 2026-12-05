@@ -279,7 +279,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
     async fn stat_at(
         &mut self,
         fd: Resource<VfsDescriptor>,
-        _path_flags: types::PathFlags,
+        path_flags: types::PathFlags,
         path: String,
     ) -> VfsFsResult<types::DescriptorStat> {
         let descriptor = self.table.get(&fd)?;
@@ -287,7 +287,10 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
         }
         let full_path = descriptor.resolve_path(&path)?;
-        let meta = self.ctx.storage.stat(&full_path).await?;
+        let meta = match path_flags.contains(types::PathFlags::SYMLINK_FOLLOW) {
+            true => self.ctx.storage.stat(&full_path).await?,
+            false => self.ctx.storage.lstat(&full_path).await?,
+        };
         Ok(metadata_to_stat(&meta))
     }
 
@@ -315,20 +318,41 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
 
     async fn link_at(
         &mut self,
-        _fd: Resource<VfsDescriptor>,
-        _old_path_flags: types::PathFlags,
-        _old_path: String,
-        _new_descriptor: Resource<VfsDescriptor>,
-        _new_path: String,
+        fd: Resource<VfsDescriptor>,
+        old_path_flags: types::PathFlags,
+        old_path: String,
+        new_descriptor: Resource<VfsDescriptor>,
+        new_path: String,
     ) -> VfsFsResult<()> {
-        // Hard links not supported in VFS
-        Err(crate::VfsError::PermissionDenied("hard links not supported".to_string()).into())
+        let old_descriptor = self.table.get(&fd)?;
+        let new_descriptor = self.table.get(&new_descriptor)?;
+        if !old_descriptor.is_dir || !new_descriptor.is_dir {
+            return Err(crate::VfsError::NotDirectory("descriptor".to_string()).into());
+        }
+        // As for a rename: the file can be changed through the new name as
+        // through the old, so both preopens must allow it.
+        if !old_descriptor.dir_perms.contains(DirPerms::MUTATE)
+            || !new_descriptor.dir_perms.contains(DirPerms::MUTATE)
+        {
+            return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
+        }
+        let old_full_path = old_descriptor.resolve_path(&old_path)?;
+        let new_full_path = new_descriptor.resolve_path(&new_path)?;
+        if self.ctx.open_files.is_unlinked(0, &old_full_path) {
+            return Err(crate::VfsError::NotFound(old_full_path).into());
+        }
+        let follow = old_path_flags.contains(types::PathFlags::SYMLINK_FOLLOW);
+        self.ctx
+            .storage
+            .hard_link(&old_full_path, &new_full_path, follow)
+            .await?;
+        Ok(())
     }
 
     async fn open_at(
         &mut self,
         fd: Resource<VfsDescriptor>,
-        _path_flags: types::PathFlags,
+        path_flags: types::PathFlags,
         path: String,
         oflags: types::OpenFlags,
         flags: types::DescriptorFlags,
@@ -339,6 +363,18 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         }
 
         let full_path = descriptor.resolve_path(&path)?;
+        // Without `symlink-follow` (`O_NOFOLLOW`), a link at the end of the
+        // path is refused rather than opened through.
+        if !path_flags.contains(types::PathFlags::SYMLINK_FOLLOW)
+            && self
+                .ctx
+                .storage
+                .lstat(&full_path)
+                .await
+                .is_ok_and(|meta| meta.is_symlink)
+        {
+            return Err(crate::VfsError::Loop(full_path).into());
+        }
 
         // Check if we're opening a directory
         let is_directory = oflags.contains(types::OpenFlags::DIRECTORY);
@@ -372,11 +408,17 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             let unlinked = self.ctx.open_files.is_unlinked(0, &full_path);
             let created = if create && descriptor.dir_perms.contains(DirPerms::MUTATE) {
                 if unlinked {
-                    // A new file takes the unlinked name, replacing the old
-                    // contents that open descriptors still use.
+                    // A new file takes the unlinked name. The old one goes
+                    // rather than being emptied, which would empty the file
+                    // under its other names too (or a link's target); the
+                    // open descriptors, which find their file by path, see
+                    // the new one.
                     self.ctx.open_files.set_linked(0, &full_path, true);
-                    self.ctx.storage.write(&full_path, &[]).await?;
-                    true
+                    match self.ctx.storage.delete(&full_path).await {
+                        Ok(()) | Err(crate::VfsError::NotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    self.ctx.storage.create_file(&full_path, false).await?
                 } else {
                     self.ctx.storage.create_file(&full_path, exclusive).await?
                 }
@@ -439,8 +481,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         fd: Resource<VfsDescriptor>,
         path: String,
     ) -> VfsFsResult<String> {
-        // Storage has no symlinks, so this fails as reading a link at any
-        // other kind of entry does: `Invalid` (`EINVAL`) for a path that
+        // Anything but a link fails: `Invalid` (`EINVAL`) for a path that
         // exists, which is how `realpath` learns a component isn't a link,
         // and `NoEntry` for one that doesn't.
         let descriptor = self.table.get(&fd)?;
@@ -448,8 +489,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
         }
         let full_path = descriptor.resolve_path(&path)?;
-        self.ctx.storage.stat(&full_path).await?;
-        Err(crate::VfsError::InvalidPath(full_path).into())
+        Ok(self.ctx.storage.read_link(&full_path).await?)
     }
 
     async fn remove_directory_at(
@@ -516,12 +556,20 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
 
     async fn symlink_at(
         &mut self,
-        _fd: Resource<VfsDescriptor>,
-        _src_path: String,
-        _dest_path: String,
+        fd: Resource<VfsDescriptor>,
+        src_path: String,
+        dest_path: String,
     ) -> VfsFsResult<()> {
-        // Symlinks not supported in VFS
-        Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
+        let descriptor = self.table.get(&fd)?;
+        if !descriptor.is_dir {
+            return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
+        }
+        if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
+            return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
+        }
+        let full_path = descriptor.resolve_path(&dest_path)?;
+        self.ctx.storage.symlink(&src_path, &full_path).await?;
+        Ok(())
     }
 
     async fn unlink_file_at(
@@ -626,9 +674,11 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         &mut self,
         fd: Resource<VfsDescriptor>,
     ) -> VfsFsResult<types::MetadataHashValue> {
+        // What the descriptor has open: through a link at the end of its
+        // path, which opening it followed.
         let descriptor = self.table.get(&fd)?;
-        let meta = self.ctx.storage.identity(&descriptor.path).await?;
-        let hash = vfs_metadata_hash(&descriptor.path, &meta);
+        let meta = self.ctx.storage.stat(&descriptor.path).await?;
+        let hash = vfs_metadata_hash(0, &descriptor.path, &meta);
         Ok(types::MetadataHashValue {
             lower: hash,
             upper: 0,
@@ -638,13 +688,18 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
     async fn metadata_hash_at(
         &mut self,
         fd: Resource<VfsDescriptor>,
-        _path_flags: types::PathFlags,
+        path_flags: types::PathFlags,
         path: String,
     ) -> VfsFsResult<types::MetadataHashValue> {
         let descriptor = self.table.get(&fd)?;
         let full_path = descriptor.resolve_path(&path)?;
-        let meta = self.ctx.storage.identity(&full_path).await?;
-        let hash = vfs_metadata_hash(&full_path, &meta);
+        // An entry's own number (`lstat`, and each entry of a directory
+        // read) needs only its identity.
+        let meta = match path_flags.contains(types::PathFlags::SYMLINK_FOLLOW) {
+            true => self.ctx.storage.stat(&full_path).await?,
+            false => self.ctx.storage.identity(&full_path).await?,
+        };
+        let hash = vfs_metadata_hash(0, &full_path, &meta);
         Ok(types::MetadataHashValue {
             lower: hash,
             upper: 0,

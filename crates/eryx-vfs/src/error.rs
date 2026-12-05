@@ -55,6 +55,12 @@ pub enum VfsError {
     #[error("invalid path: {0}")]
     InvalidPath(String),
 
+    /// A symbolic link where none may be: at the end of a path opened
+    /// without following one, or too many of them in a row. Guests see
+    /// `ELOOP`.
+    #[error("too many levels of symbolic links: {0}")]
+    Loop(String),
+
     /// I/O error.
     #[error("I/O error: {0}")]
     Io(String),
@@ -82,9 +88,9 @@ pub enum VfsError {
     #[error("resource busy: {0}")]
     Busy(String),
 
-    /// A rename between two mounts with different backends (two storages,
-    /// or a storage and the host filesystem). Guests see `EXDEV`, as for a
-    /// rename between filesystems, so code that copies instead can tell.
+    /// A rename or hard link between two mounts with different backends (two
+    /// storages, or a storage and the host filesystem). Guests see `EXDEV`,
+    /// as between filesystems, so code that copies instead can tell.
     #[error("cross-device rename: {0}")]
     CrossDevice(String),
 
